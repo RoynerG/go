@@ -6,6 +6,20 @@ namespace App\Core;
 
 final class Env
 {
+    /**
+     * Carga el .env del proyecto. En desarrollo, PORTALES_ENV_FILE puede apuntar
+     * a otro archivo .env.* de la raiz (por ejemplo .env.dev) para no tocar produccion.
+     */
+    public static function loadProject(string $root): void
+    {
+        $file = '.env';
+        $override = getenv('PORTALES_ENV_FILE');
+        if (is_string($override) && preg_match('/^\.env\.[a-z0-9_-]+$/i', $override)) {
+            $file = $override;
+        }
+        self::load(rtrim($root, '/\\') . '/' . $file);
+    }
+
     public static function load(string $path): void
     {
         if (!is_file($path)) {

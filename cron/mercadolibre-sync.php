@@ -10,7 +10,7 @@ if (PHP_SAPI !== 'cli') {
     exit;
 }
 require dirname(__DIR__) . '/app/bootstrap.php';
-Env::load(dirname(__DIR__) . '/.env');
+Env::loadProject(dirname(__DIR__));
 date_default_timezone_set(Env::get('APP_TIMEZONE', 'America/Bogota'));
 try {
     $dryRun = in_array('--dry-run', $argv, true);

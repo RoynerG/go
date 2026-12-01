@@ -8,7 +8,7 @@ use App\Models\InmuebleRepository;
 
 require dirname(__DIR__) . '/app/bootstrap.php';
 
-Env::load(dirname(__DIR__) . '/.env');
+Env::loadProject(dirname(__DIR__));
 date_default_timezone_set(Env::get('APP_TIMEZONE', 'America/Bogota'));
 
 $apply = in_array('--apply', $argv, true);

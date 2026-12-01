@@ -47,6 +47,20 @@ final class ApiInmuebleController
         Response::json(['ok' => $ok, 'reference_id' => $referenceId], $ok ? 200 : 404);
     }
 
+    /** Republicar desde WordPress: vuelve a disponible con los datos actuales del inmueble. */
+    public function publish(string $referenceId): void
+    {
+        if (!$this->authorized()) {
+            Response::json(['ok' => false, 'error' => 'No autorizado'], 401);
+            return;
+        }
+
+        $payload = Request::json();
+        $payload['reference_id'] = $referenceId;
+        $payload['estado'] = 'Disponible';
+        $this->save($payload);
+    }
+
     private function save(array $payload, int $status = 200): void
     {
         try {

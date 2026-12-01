@@ -28,16 +28,25 @@ final class AuthController
             return;
         }
 
+        $email = mb_strtolower(trim((string) ($_POST['email'] ?? '')));
+        $attemptKey = $email . '|' . ($_SERVER['REMOTE_ADDR'] ?? '');
+
         try {
             $users = new UserRepository();
+            if ($users->tooManyAttempts($attemptKey)) {
+                Response::view('auth/login', ['error' => 'Demasiados intentos. Espera 15 minutos e intenta de nuevo.']);
+                return;
+            }
             $users->ensureDefaultAdmin();
-            $user = $users->findByEmail(trim((string) ($_POST['email'] ?? '')));
+            $user = $users->findByEmail($email);
 
             if (!$user || !password_verify((string) ($_POST['password'] ?? ''), $user['password_hash'])) {
+                $users->recordFailure($attemptKey);
                 Response::view('auth/login', ['error' => 'Correo o contrasena incorrectos.']);
                 return;
             }
 
+            $users->clearFailures($attemptKey);
             Auth::login($user);
             $users->markLogin((int) $user['id']);
             Url::redirect('/panel/inmuebles');
