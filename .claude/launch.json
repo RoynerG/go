@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "panel-local",
+      "runtimeExecutable": "php",
+      "runtimeArgs": ["tools/dev/serve.php"],
+      "port": 8099
+    },
+    {
+      "name": "wp-mock",
+      "runtimeExecutable": "php",
+      "runtimeArgs": ["tools/dev/serve.php", "wp-mock"],
+      "port": 8098
+    }
+  ]
+}

@@ -15,3 +15,5 @@ spl_autoload_register(function (string $class): void {
         require $path;
     }
 });
+
+require __DIR__ . '/helpers.php';

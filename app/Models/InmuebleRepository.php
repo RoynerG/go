@@ -10,12 +10,17 @@ use PDO;
 final class InmuebleRepository
 {
     private PDO $pdo;
+    private static bool $schemaReady = false;
 
     public function __construct()
     {
         $this->pdo = Database::pdo();
-        $this->ensureOptionalSchema();
-        (new MercadolibreRepository($this->pdo))->migrate();
+        // La verificacion del esquema se hace una vez por peticion, no por cada instancia.
+        if (!self::$schemaReady) {
+            $this->ensureOptionalSchema();
+            (new MercadolibreRepository($this->pdo))->migrate();
+            self::$schemaReady = true;
+        }
     }
 
     public function upsertFromPayload(array $payload): int
@@ -23,8 +28,22 @@ final class InmuebleRepository
         $referenceId = $this->referenceId($payload);
         $existing = $this->findByReference($referenceId);
         $data = $this->normalize($payload, $referenceId);
+        if ($data['estado'] !== 'no_disponible') {
+            $data['razon_despublicacion'] = null;
+        }
         if ($existing) {
             $data['is_exclusive'] = (int) ($existing['is_exclusive'] ?? 0);
+            // Las decisiones tomadas en el panel prevalecen sobre los valores por defecto de WordPress.
+            $available = $data['estado'] !== 'no_disponible';
+            foreach (['proppit_manual' => 'publicar_proppit', 'fincaraiz_manual' => 'publicar_fincaraiz', 'boosted_manual' => 'is_boosted'] as $manual => $flag) {
+                if ($existing[$manual] !== null && $existing[$manual] !== '') {
+                    $data[$flag] = $available ? (int) $existing[$manual] : 0;
+                }
+            }
+            if ($existing['fincaraiz_manual'] === null || $existing['fincaraiz_manual'] === '') {
+                // El cupo de Finca Raiz lo reparte la auditoria; WordPress no lo fuerza.
+                $data['publicar_fincaraiz'] = $available ? (int) ($existing['publicar_fincaraiz'] ?? 0) : 0;
+            }
         }
 
         $this->pdo->beginTransaction();
@@ -58,20 +77,18 @@ final class InmuebleRepository
             return false;
         }
 
-        $statement = $this->pdo->prepare("UPDATE inmuebles SET estado = 'no_disponible', publicar_proppit = 0, publicar_fincaraiz = 0, updated_at = NOW() WHERE id = :id");
-        $statement->execute(['id' => $inmueble['id']]);
+        // La razon es un dato del inmueble, no un error del portal.
+        $statement = $this->pdo->prepare("UPDATE inmuebles SET estado = 'no_disponible', publicar_proppit = 0, publicar_fincaraiz = 0, razon_despublicacion = :reason, updated_at = NOW() WHERE id = :id");
+        $statement->execute(['id' => $inmueble['id'], 'reason' => $reason !== null ? mb_substr(trim($reason), 0, 180) : null]);
 
         $statement = $this->pdo->prepare(
             "UPDATE proppit_ads
-             SET desired_action = 'delete', sync_status = 'pending', last_error = :reason, updated_at = NOW()
+             SET desired_action = 'delete', sync_status = 'pending', last_error = NULL, updated_at = NOW()
              WHERE inmueble_id = :inmueble_id"
         );
-        $statement->execute([
-            'inmueble_id' => $inmueble['id'],
-            'reason' => $reason,
-        ]);
+        $statement->execute(['inmueble_id' => $inmueble['id']]);
 
-        $this->ensureFincaraizActionAd((int) $inmueble['id'], 'pause', $reason);
+        $this->upsertFincaraizAd((int) $inmueble['id'], 'pause', false);
 
         return true;
     }
@@ -94,12 +111,14 @@ final class InmuebleRepository
 
         $this->pdo->beginTransaction();
         try {
-            $this->pdo->prepare(
-                'UPDATE inmuebles SET publicar_proppit = :publicar, updated_at = NOW() WHERE id = :id'
-            )->execute([
-                'publicar' => $action === 'delete' ? 0 : 1,
-                'id' => $inmuebleId,
-            ]);
+            if ($action === 'update') {
+                $this->pdo->prepare('UPDATE inmuebles SET publicar_proppit = 1 WHERE id = ?')->execute([$inmuebleId]);
+            } else {
+                // Publicar o despublicar desde el panel queda como decision manual que el cron respeta.
+                $value = $action === 'delete' ? 0 : 1;
+                $this->pdo->prepare('UPDATE inmuebles SET publicar_proppit = :publicar, proppit_manual = :manual WHERE id = :id')
+                    ->execute(['publicar' => $value, 'manual' => $value, 'id' => $inmuebleId]);
+            }
 
             $this->ensureActionAd($inmuebleId, $action);
 
@@ -131,15 +150,24 @@ final class InmuebleRepository
             return false;
         }
 
+        if (in_array($action, ['publish', 'activate'], true) && (int) ($inmueble['publicar_fincaraiz'] ?? 0) !== 1) {
+            $quota = $this->fincaraizQuotaStatus();
+            if ($quota['manual_on'] >= $quota['quota']) {
+                throw new \RuntimeException(sprintf(
+                    'Cupo de Finca Raiz lleno (%d de %d fijados en el panel). Despublica otro inmueble de Finca Raiz primero.',
+                    $quota['manual_on'],
+                    $quota['quota']
+                ));
+            }
+        }
+
         $this->pdo->beginTransaction();
         try {
-            if ($action !== 'verify') {
-                $this->pdo->prepare(
-                    'UPDATE inmuebles SET publicar_fincaraiz = :publicar, updated_at = NOW() WHERE id = :id'
-                )->execute([
-                    'publicar' => $action === 'pause' ? 0 : 1,
-                    'id' => $inmuebleId,
-                ]);
+            if (in_array($action, ['publish', 'activate', 'pause'], true)) {
+                // Fijado manualmente: la auditoria automatica no lo quita ni lo vuelve a marcar.
+                $value = $action === 'pause' ? 0 : 1;
+                $this->pdo->prepare('UPDATE inmuebles SET publicar_fincaraiz = :publicar, fincaraiz_manual = :manual WHERE id = :id')
+                    ->execute(['publicar' => $value, 'manual' => $value, 'id' => $inmuebleId]);
             }
 
             $this->ensureFincaraizActionAd($inmuebleId, $action);
@@ -165,7 +193,9 @@ final class InmuebleRepository
 
         $this->pdo->beginTransaction();
         try {
-            $this->pdo->prepare("UPDATE inmuebles SET {$flag} = IF({$flag} = 1, 0, 1), updated_at = NOW() WHERE id = :id")
+            $manual = $flag === 'is_boosted' ? ', boosted_manual = IF(is_boosted = 1, 0, 1)' : '';
+            // MySQL evalua SET de izquierda a derecha: el valor manual se calcula antes de invertir la columna.
+            $this->pdo->prepare("UPDATE inmuebles SET " . ltrim($manual, ', ') . ($manual ? ', ' : '') . "{$flag} = IF({$flag} = 1, 0, 1), updated_at = NOW() WHERE id = :id")
                 ->execute(['id' => $inmuebleId]);
             $this->ensureActionAd($inmuebleId, ($inmueble['proppit']['remote_status'] ?? null) === 'published' ? 'update' : 'publish');
             $this->pdo->commit();
@@ -291,6 +321,10 @@ final class InmuebleRepository
                     $stats['pause']++;
                     continue;
                 }
+                if (!$hasExternalId && in_array($desiredAction, ['publish', 'update', 'activate'], true) && $syncStatus !== 'synced') {
+                    // Salio del cupo o dejo de estar disponible antes de enviarse: no se publica.
+                    $this->cancelFincaraizUnsent($id);
+                }
                 $stats['skipped']++;
                 continue;
             }
@@ -338,10 +372,12 @@ final class InmuebleRepository
 
     private function enablePublishByDefault(): int
     {
+        // Solo los inmuebles en modo automatico; un "despublicar" del panel se respeta.
+        // updated_at no se toca para no provocar actualizaciones innecesarias en otros portales.
         $statement = $this->pdo->prepare(
             "UPDATE inmuebles
-             SET publicar_proppit = 1, updated_at = NOW()
-             WHERE estado <> 'no_disponible' AND publicar_proppit = 0"
+             SET publicar_proppit = 1, updated_at = updated_at
+             WHERE estado <> 'no_disponible' AND publicar_proppit = 0 AND proppit_manual IS NULL"
         );
         $statement->execute();
         return $statement->rowCount();
@@ -349,67 +385,69 @@ final class InmuebleRepository
 
     private function enableFincaraizPublishByDefault(): int
     {
-        if (!\App\Core\Env::bool('FINCARAIZ_AUTO_MARK', false)) {
-            return 0;
-        }
-
-        $quota = $this->fincaraizQuota();
-        if ($quota <= 0) {
-            $statement = $this->pdo->prepare(
-                "UPDATE inmuebles
-                 SET publicar_fincaraiz = 0, updated_at = NOW()
-                 WHERE publicar_fincaraiz = 1"
-            );
-            $statement->execute();
-            return $statement->rowCount();
-        }
-
-        $idsStatement = $this->pdo->prepare(
-            "SELECT i.id
-             FROM inmuebles i
-             LEFT JOIN fincaraiz_ads f ON f.inmueble_id = i.id
-             WHERE i.estado <> 'no_disponible'
-             ORDER BY
-                (i.publicar_fincaraiz = 1) DESC,
-                (f.remote_status = 'active') DESC,
-                i.is_boosted DESC,
-                i.updated_at DESC,
-                i.id DESC
-             LIMIT :quota"
+        // Los fijados en el panel mandan: activos manuales ocupan cupo primero, los excluidos nunca entran.
+        $manualOn = $this->pdo->prepare(
+            "UPDATE inmuebles SET publicar_fincaraiz = 1, updated_at = updated_at
+             WHERE estado <> 'no_disponible' AND fincaraiz_manual = 1 AND publicar_fincaraiz = 0"
         );
-        $idsStatement->bindValue(':quota', $quota, PDO::PARAM_INT);
-        $idsStatement->execute();
-        $ids = array_map('intval', $idsStatement->fetchAll(PDO::FETCH_COLUMN) ?: []);
+        $manualOn->execute();
+        $manualOff = $this->pdo->prepare(
+            "UPDATE inmuebles SET publicar_fincaraiz = 0, updated_at = updated_at
+             WHERE fincaraiz_manual = 0 AND publicar_fincaraiz = 1"
+        );
+        $manualOff->execute();
+        $changed = $manualOn->rowCount() + $manualOff->rowCount();
+
+        if (!\App\Core\Env::bool('FINCARAIZ_AUTO_MARK', false)) {
+            return $changed;
+        }
+
+        $status = $this->fincaraizQuotaStatus();
+        $free = max(0, $status['quota'] - $status['manual_on']);
+
+        $ids = [];
+        if ($free > 0) {
+            $idsStatement = $this->pdo->prepare(
+                "SELECT i.id
+                 FROM inmuebles i
+                 LEFT JOIN fincaraiz_ads f ON f.inmueble_id = i.id
+                 WHERE i.estado <> 'no_disponible' AND i.fincaraiz_manual IS NULL
+                 ORDER BY
+                    (i.publicar_fincaraiz = 1) DESC,
+                    (f.remote_status = 'active') DESC,
+                    i.is_boosted DESC,
+                    i.updated_at DESC,
+                    i.id DESC
+                 LIMIT :free"
+            );
+            $idsStatement->bindValue(':free', $free, PDO::PARAM_INT);
+            $idsStatement->execute();
+            $ids = array_map('intval', $idsStatement->fetchAll(PDO::FETCH_COLUMN) ?: []);
+        }
 
         if (!$ids) {
             $statement = $this->pdo->prepare(
-                "UPDATE inmuebles
-                 SET publicar_fincaraiz = 0, updated_at = NOW()
-                 WHERE publicar_fincaraiz = 1"
+                "UPDATE inmuebles SET publicar_fincaraiz = 0, updated_at = updated_at
+                 WHERE publicar_fincaraiz = 1 AND fincaraiz_manual IS NULL"
             );
             $statement->execute();
-            return $statement->rowCount();
+            return $changed + $statement->rowCount();
         }
 
         $placeholders = implode(',', array_fill(0, count($ids), '?'));
         $enable = $this->pdo->prepare(
-            "UPDATE inmuebles
-             SET publicar_fincaraiz = 1, updated_at = NOW()
+            "UPDATE inmuebles SET publicar_fincaraiz = 1, updated_at = updated_at
              WHERE id IN ({$placeholders}) AND publicar_fincaraiz = 0"
         );
         $enable->execute($ids);
-        $changed = $enable->rowCount();
 
         $disable = $this->pdo->prepare(
-            "UPDATE inmuebles
-             SET publicar_fincaraiz = 0, updated_at = NOW()
-             WHERE estado <> 'no_disponible'
-               AND publicar_fincaraiz = 1
-               AND id NOT IN ({$placeholders})"
+            "UPDATE inmuebles SET publicar_fincaraiz = 0, updated_at = updated_at
+             WHERE publicar_fincaraiz = 1 AND fincaraiz_manual IS NULL AND id NOT IN ({$placeholders})"
         );
         $disable->execute($ids);
 
-        return $changed + $disable->rowCount();
+        return $changed + $enable->rowCount() + $disable->rowCount();
     }
 
     private function fincaraizQuota(): int
@@ -417,12 +455,68 @@ final class InmuebleRepository
         return max(0, (int) (\App\Core\Env::get('FINCARAIZ_QUOTA', '50') ?: 50));
     }
 
+    /** Cupo de Finca Raiz: contratado, fijados a mano, marcados en total y activos segun el portal. */
+    public function fincaraizQuotaStatus(): array
+    {
+        $row = $this->pdo->query(
+            "SELECT
+                SUM(i.estado <> 'no_disponible' AND i.fincaraiz_manual = 1) AS manual_on,
+                SUM(i.estado <> 'no_disponible' AND i.publicar_fincaraiz = 1) AS marked,
+                SUM(f.remote_status = 'active') AS active,
+                SUM(f.remote_status = 'disabled') AS disabled
+             FROM inmuebles i
+             LEFT JOIN fincaraiz_ads f ON f.inmueble_id = i.id"
+        )->fetch() ?: [];
+
+        return [
+            'quota' => $this->fincaraizQuota(),
+            'manual_on' => (int) ($row['manual_on'] ?? 0),
+            'marked' => (int) ($row['marked'] ?? 0),
+            'active' => (int) ($row['active'] ?? 0),
+            'disabled' => (int) ($row['disabled'] ?? 0),
+            'auto_mark' => \App\Core\Env::bool('FINCARAIZ_AUTO_MARK', false),
+        ];
+    }
+
+    public function proppitQuotaStatus(): array
+    {
+        $row = $this->pdo->query(
+            "SELECT
+                SUM(p.remote_status = 'published') AS published,
+                SUM(i.estado <> 'no_disponible' AND i.is_boosted = 1) AS boosted,
+                SUM(i.estado <> 'no_disponible' AND i.publicar_proppit = 1) AS marked,
+                SUM(i.proppit_manual = 0) AS manual_off
+             FROM inmuebles i
+             LEFT JOIN proppit_ads p ON p.inmueble_id = i.id"
+        )->fetch() ?: [];
+
+        return [
+            'published' => (int) ($row['published'] ?? 0),
+            'boosted' => (int) ($row['boosted'] ?? 0),
+            'boosted_quota' => max(0, (int) \App\Core\Env::get('PROPPIT_BOOSTED_QUOTA', '0')),
+            'marked' => (int) ($row['marked'] ?? 0),
+            'manual_off' => (int) ($row['manual_off'] ?? 0),
+        ];
+    }
+
+    /** Devuelve un portal al modo automatico: el cron decide segun disponibilidad y cupo. */
+    public function setPortalAuto(int $inmuebleId, string $portal): bool
+    {
+        $column = ['proppit' => 'proppit_manual', 'fincaraiz' => 'fincaraiz_manual'][$portal] ?? null;
+        if ($column === null) {
+            return false;
+        }
+        $statement = $this->pdo->prepare("UPDATE inmuebles SET {$column} = NULL WHERE id = ?");
+        $statement->execute([$inmuebleId]);
+        return $statement->rowCount() > 0;
+    }
+
     private function enableBoostedByDefault(): array
     {
         $statement = $this->pdo->prepare(
             "UPDATE inmuebles
              SET is_boosted = 1, updated_at = NOW()
-             WHERE estado <> 'no_disponible' AND is_boosted = 0"
+             WHERE estado <> 'no_disponible' AND is_boosted = 0 AND boosted_manual IS NULL"
         );
         $statement->execute();
         return ['enabled' => $statement->rowCount(), 'disabled' => 0];
@@ -496,6 +590,7 @@ final class InmuebleRepository
                     i.tipo_inmueble, i.categoria, i.destinacion,
                     i.habitaciones, i.banos, i.area_construida, i.area_privada, i.parqueaderos,
                     i.estrato, i.publicar_proppit, i.publicar_fincaraiz, i.is_boosted, i.is_exclusive,
+                    i.proppit_manual, i.fincaraiz_manual, i.boosted_manual, i.wp_post_id,
                     u.direccion, u.barrio,
                     (SELECT m.url FROM inmueble_multimedia m WHERE m.inmueble_id = i.id ORDER BY FIELD(m.tipo, 'portada', 'galeria'), m.orden, m.id LIMIT 1) AS portada_url,
                     p.desired_action, p.remote_status, p.sync_status, p.last_error, p.last_synced_at, p.updated_at
@@ -505,14 +600,19 @@ final class InmuebleRepository
                     f.last_synced_at AS fincaraiz_last_synced_at
                     , ml.remote_status AS mercadolibre_remote_status, ml.sync_status AS mercadolibre_sync_status,
                     ml.desired_action AS mercadolibre_desired_action, ml.last_error AS mercadolibre_last_error,
-                    ml.listing_type_id AS mercadolibre_listing_type, ml.property_age AS mercadolibre_property_age
+                    ml.listing_type_id AS mercadolibre_listing_type, ml.property_age AS mercadolibre_property_age,
+                    ml.intent AS mercadolibre_intent, ml.external_url AS mercadolibre_external_url
              FROM inmuebles i
              LEFT JOIN inmueble_ubicaciones u ON u.inmueble_id = i.id
              LEFT JOIN proppit_ads p ON p.inmueble_id = i.id
              LEFT JOIN fincaraiz_ads f ON f.inmueble_id = i.id
              LEFT JOIN mercadolibre_ads ml ON ml.inmueble_id = i.id
              " . ($where ? 'WHERE ' . implode(' AND ', $where) : '') . "
-             ORDER BY i.updated_at DESC
+             ORDER BY " . match ($filters['sort'] ?? '') {
+                'fincaraiz' => 'i.publicar_fincaraiz DESC, (f.remote_status = \'active\') DESC, i.updated_at DESC',
+                'proppit' => 'i.publicar_proppit DESC, (p.remote_status = \'published\') DESC, i.updated_at DESC',
+                default => 'i.updated_at DESC',
+            } . "
              LIMIT :limit OFFSET :offset";
 
         $statement = $this->pdo->prepare($sql);
@@ -522,15 +622,8 @@ final class InmuebleRepository
         $statement->bindValue(':limit', $perPage, PDO::PARAM_INT);
         $statement->bindValue(':offset', $offset, PDO::PARAM_INT);
         $statement->execute();
-        $rows = $statement->fetchAll();
-
-        foreach ($rows as &$row) {
-            $row['contactos'] = $this->many('SELECT * FROM inmueble_contactos WHERE inmueble_id = :id', (int) $row['id']);
-            $row['caracteristicas'] = $this->many('SELECT * FROM inmueble_caracteristicas WHERE inmueble_id = :id ORDER BY tipo, valor', (int) $row['id']);
-            $row['multimedia'] = $this->many('SELECT * FROM inmueble_multimedia WHERE inmueble_id = :id ORDER BY orden, id', (int) $row['id']);
-        }
-
-        return $rows;
+        // El listado solo necesita la portada (ya incluida); la ficha carga el resto.
+        return $statement->fetchAll();
     }
 
     public function panelCount(array $filters = []): int
@@ -860,9 +953,8 @@ final class InmuebleRepository
             'ano_construccion' => $this->intOrNull($payload['ano_construccion'] ?? null),
             'estado' => $this->normalizeEstado($payload['estado'] ?? 'disponible'),
             'publicar_proppit' => $this->normalizeEstado($payload['estado'] ?? 'disponible') === 'no_disponible' ? 0 : 1,
-            'publicar_fincaraiz' => $this->normalizeEstado($payload['estado'] ?? 'disponible') === 'no_disponible'
-                ? 0
-                : ($this->bool($payload['publicar_fincaraiz'] ?? $payload['fincaraiz'] ?? true) ? 1 : 0),
+            // Finca Raiz tiene cupo: un inmueble nuevo entra por la auditoria automatica o por el panel.
+            'publicar_fincaraiz' => 0,
             'is_boosted' => $this->normalizeEstado($payload['estado'] ?? 'disponible') === 'no_disponible' ? 0 : 1,
             'is_exclusive' => $this->bool($this->firstPayloadValue($payload, ['isExclusive', 'is_exclusive', 'exclusive', 'exclusivo'], false)) ? 1 : 0,
             'source_payload' => json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
@@ -909,7 +1001,7 @@ final class InmuebleRepository
             'codigo_postal' => $this->strOrNull(($payload['codigo_postal'] ?? null) ?: ($payload['postcode'] ?? null) ?: ($barrioData['codigo_postal'] ?? null)),
             'latitud' => (float) $latitud,
             'longitud' => (float) $longitud,
-            'visibilidad' => in_array(($payload['visibilidad_proppit'] ?? 'approximate'), ['accurate', 'approximate'], true)
+            'visibilidad' => in_array(($payload['visibilidad_proppit'] ?? null), ['accurate', 'approximate'], true)
                 ? $payload['visibilidad_proppit']
                 : 'approximate',
         ]);
@@ -1100,6 +1192,8 @@ final class InmuebleRepository
                country = VALUES(country),
                desired_action = VALUES(desired_action),
                sync_status = 'pending',
+               last_error = NULL,
+               next_sync_at = NULL,
                updated_at = NOW()"
         );
         $statement->execute([
@@ -1171,11 +1265,31 @@ final class InmuebleRepository
     private function upsertFincaraizAd(int $id, string $action, bool $publishIntent): void
     {
         if (!$publishIntent) {
-            $this->ensureFincaraizActionAd($id, 'pause');
+            // Solo se pausa lo que existe en Finca Raiz; un inmueble sin aviso no necesita tarea.
+            $statement = $this->pdo->prepare("SELECT external_id, remote_status FROM fincaraiz_ads WHERE inmueble_id = ?");
+            $statement->execute([$id]);
+            $ad = $statement->fetch();
+            if ($ad && trim((string) $ad['external_id']) !== '' && !in_array($ad['remote_status'], ['disabled', 'deleted'], true)) {
+                $this->ensureFincaraizActionAd($id, 'pause');
+            } elseif ($ad && trim((string) $ad['external_id']) === '') {
+                $this->cancelFincaraizUnsent($id);
+            }
             return;
         }
 
         $this->ensureFincaraizActionAd($id, $action);
+    }
+
+    /** Cancela una publicacion de Finca Raiz que aun no se envio (no hay aviso que pausar). */
+    private function cancelFincaraizUnsent(int $inmuebleId): void
+    {
+        $this->pdo->prepare(
+            "UPDATE fincaraiz_ads
+             SET desired_action = 'pause', sync_status = 'synced', remote_status = 'not_sent',
+                 last_error = NULL, next_sync_at = NULL, updated_at = NOW()
+             WHERE inmueble_id = ? AND (external_id IS NULL OR external_id = '')
+               AND desired_action IN ('publish','update','activate') AND sync_status <> 'processing'"
+        )->execute([$inmuebleId]);
     }
 
     private function ensureFincaraizActionAd(int $inmuebleId, string $action, ?string $reason = null): void
@@ -1293,7 +1407,7 @@ final class InmuebleRepository
                 : (($filters['portal'] ?? '') === 'fincaraiz' ? 'i.publicar_fincaraiz = 0' : 'i.publicar_proppit = 0');
         }
         if (($filters['proppit_estado'] ?? '') !== '') {
-            $where[] = 'p.remote_status = :proppit_estado';
+            $where[] = "COALESCE(p.remote_status, 'not_sent') = :proppit_estado";
             $params['proppit_estado'] = $filters['proppit_estado'];
         }
         if (($filters['proppit_action'] ?? '') !== '') {
@@ -1301,7 +1415,7 @@ final class InmuebleRepository
             $params['proppit_action'] = $filters['proppit_action'];
         }
         if (($filters['fincaraiz_estado'] ?? '') !== '') {
-            $where[] = 'f.remote_status = :fincaraiz_estado';
+            $where[] = "COALESCE(f.remote_status, 'not_sent') = :fincaraiz_estado";
             $params['fincaraiz_estado'] = $filters['fincaraiz_estado'];
         }
         if (($filters['fincaraiz_action'] ?? '') !== '') {
@@ -1320,11 +1434,13 @@ final class InmuebleRepository
             $where[] = 'i.estado = :disponibilidad';
             $params['disponibilidad'] = $filters['disponibilidad'];
         }
-        if (($filters['portal'] ?? '') === 'proppit') {
-            $where[] = "(i.publicar_proppit = 1 OR p.remote_status IS NOT NULL AND p.remote_status <> 'not_sent')";
+        if (in_array($filters['proppit_cola'] ?? '', ['pending', 'failed'], true)) {
+            $where[] = $filters['proppit_cola'] === 'pending' ? "p.sync_status IN ('pending','processing')" : 'p.sync_status = :proppit_cola';
+            if ($filters['proppit_cola'] === 'failed') $params['proppit_cola'] = 'failed';
         }
-        if (($filters['portal'] ?? '') === 'fincaraiz') {
-            $where[] = "(i.publicar_fincaraiz = 1 OR f.remote_status IS NOT NULL AND f.remote_status <> 'not_sent')";
+        if (in_array($filters['fincaraiz_cola'] ?? '', ['pending', 'failed'], true)) {
+            $where[] = $filters['fincaraiz_cola'] === 'pending' ? "f.sync_status IN ('pending','processing')" : 'f.sync_status = :fincaraiz_cola';
+            if ($filters['fincaraiz_cola'] === 'failed') $params['fincaraiz_cola'] = 'failed';
         }
 
         return [$where, $params];
@@ -1435,6 +1551,11 @@ final class InmuebleRepository
         $this->ensureColumn('inmuebles', 'publicar_fincaraiz', 'TINYINT(1) NOT NULL DEFAULT 0 AFTER publicar_proppit');
         $this->ensureColumn('inmuebles', 'is_boosted', 'TINYINT(1) NOT NULL DEFAULT 0 AFTER publicar_proppit');
         $this->ensureColumn('inmuebles', 'is_exclusive', 'TINYINT(1) NOT NULL DEFAULT 0 AFTER is_boosted');
+        // NULL = automatico; 1/0 = decision fijada desde el panel que el cron respeta.
+        $this->ensureColumn('inmuebles', 'proppit_manual', 'TINYINT(1) NULL DEFAULT NULL AFTER is_exclusive');
+        $this->ensureColumn('inmuebles', 'fincaraiz_manual', 'TINYINT(1) NULL DEFAULT NULL AFTER proppit_manual');
+        $this->ensureColumn('inmuebles', 'boosted_manual', 'TINYINT(1) NULL DEFAULT NULL AFTER fincaraiz_manual');
+        $this->ensureColumn('inmuebles', 'razon_despublicacion', 'VARCHAR(180) NULL DEFAULT NULL AFTER estado');
         $this->ensureColumn('inmueble_ubicaciones', 'codigo_postal', 'VARCHAR(20) DEFAULT NULL AFTER pais');
         $this->ensureColumn('app_barrios_catalog', 'ciudad', 'VARCHAR(150) DEFAULT NULL AFTER longitud');
         $this->ensureColumn('app_barrios_catalog', 'departamento', 'VARCHAR(150) DEFAULT NULL AFTER ciudad');

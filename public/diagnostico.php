@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 require dirname(__DIR__) . '/app/bootstrap.php';
 
-\App\Core\Env::load(dirname(__DIR__) . '/.env');
+\App\Core\Env::loadProject(dirname(__DIR__));
 
 $secret = \App\Core\Env::get('API_SHARED_SECRET', '');
 $key = $_GET['key'] ?? '';
