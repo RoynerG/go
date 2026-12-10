@@ -210,7 +210,9 @@ final class MercadolibrePayloadBuilder
                 throw new RuntimeException('El barrio homologado no pertenece a la ciudad del inmueble.');
             }
         } else {
-            $neighborhood = $this->match($cityData['neighborhoods'] ?? [], $barrio === 'morros' ? ['zona norte'] : [$barrio], 'barrio ' . $barrio . ' (homologa MERCADOLIBRE_LOCATION_MAP)');
+            $names = $barrio === 'morros' ? ['zona norte'] : [$barrio];
+            $neighborhood = self::uniquePartialMatch($cityData['neighborhoods'] ?? [], $barrio)
+                ?? $this->match($cityData['neighborhoods'] ?? [], $names, 'barrio ' . $barrio . ' (agregalo en app_barrios_catalog)');
         }
         $address = self::effectiveAddress($location);
         if ($address === '') {
@@ -228,14 +230,28 @@ final class MercadolibrePayloadBuilder
         $generated = $this->generatedDescription($property, $offer);
 
         if ($source === '') {
-            return $generated;
+            return self::plainText($generated);
         }
 
         if ($generated !== '' && mb_stripos($source, 'Caracteristicas principales') === false) {
-            return trim($source . "\n\n" . $generated);
+            return self::plainText($source . "\n\n" . $generated);
         }
 
-        return $source;
+        return self::plainText($source);
+    }
+
+    /**
+     * Mercado Libre rechaza con "The description must be in plain text" los emojis,
+     * simbolos graficos, caracteres de control y marcas tipo HTML.
+     */
+    public static function plainText(string $text): string
+    {
+        $text = str_replace(["\r\n", "\r", "\t", "\u{00A0}"], ["\n", "\n", ' ', ' '], $text);
+        $text = str_replace(['•', '●', '▪', '►', '✓', '✔', '★', '–', '—', '“', '”', '‘', '’', '…'], ['-', '-', '-', '-', '-', '-', '-', '-', '-', '"', '"', "'", "'", '...'], $text);
+        // Solo letras, numeros, puntuacion comun, espacios y saltos de linea.
+        $text = (string) preg_replace('/[^\p{L}\p{N}\n .,;:!?¡¿()\'"\-\/%$+#=°²³&*]/u', ' ', $text);
+        $lines = array_map(static fn ($line) => trim((string) preg_replace('/ {2,}/', ' ', $line)), explode("\n", $text));
+        return trim((string) preg_replace("/\n{3,}/", "\n\n", implode("\n", $lines)));
     }
 
     private function cleanDescription(string $text): string
@@ -372,6 +388,28 @@ final class MercadolibrePayloadBuilder
             }
         }
         return $attributes;
+    }
+
+    /**
+     * Barrio exacto, o el unico barrio de la ciudad cuyo nombre contiene al otro
+     * (ej. "Manzanillo del Mar" frente a "Corregimiento Manzanillo del Mar").
+     * Si hay cero o varios candidatos no se elige ninguno: no se inventan barrios.
+     */
+    public static function uniquePartialMatch(array $options, string $barrio): ?array
+    {
+        $barrio = self::normalize($barrio);
+        if (mb_strlen($barrio) < 4) {
+            return null;
+        }
+        $exact = array_values(array_filter($options, static fn ($o) => self::normalize((string) ($o['name'] ?? '')) === $barrio));
+        if (count($exact) === 1) {
+            return $exact[0];
+        }
+        $partial = array_values(array_filter($options, static function ($o) use ($barrio): bool {
+            $name = self::normalize((string) ($o['name'] ?? ''));
+            return $name !== '' && mb_strlen($name) >= 4 && (str_contains($name, $barrio) || str_contains($barrio, $name));
+        }));
+        return count($partial) === 1 ? $partial[0] : null;
     }
 
     private function match(array $options, array $names, string $label): array

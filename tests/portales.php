@@ -77,6 +77,14 @@ ok($status['manual_on'] === 2 && $status['quota'] === 2, 'Estado de cupo cuenta 
 $repo->refreshFincaraizQueueFromInmuebles();
 ok((int) $row($c)['publicar_fincaraiz'] === 0, 'La auditoria no mete un automatico cuando los fijados llenan el cupo');
 
+// Fijar un aviso que ya esta activo no crea otro: queda como actualizacion.
+$pdo->exec("UPDATE inmuebles SET fincaraiz_manual = NULL WHERE id = {$a}");
+$pdo->exec("UPDATE fincaraiz_ads SET external_id = 'FR-A', remote_status = 'active', sync_status = 'synced', desired_action = 'update' WHERE inmueble_id = {$a}");
+$before = $row($a)['updated_at'];
+ok($repo->queueFincaraizAction($a, 'publish'), 'Fijar un activo');
+ok($fr($a)['desired_action'] === 'update' && (int) $row($a)['fincaraiz_manual'] === 1, 'Fijar un activo lo actualiza en vez de crear un duplicado');
+ok($row($a)['updated_at'] === $before, 'Fijar en Finca Raiz no marca el inmueble como modificado para otros portales');
+
 // Despublicar libera cupo y queda fijado como "no".
 ok($repo->queueFincaraizAction($b, 'pause'), 'Desactivar B en Finca Raiz');
 ok((int) $row($b)['fincaraiz_manual'] === 0 && (int) $row($b)['publicar_fincaraiz'] === 0, 'Desactivar queda fijado');

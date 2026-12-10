@@ -149,6 +149,20 @@ final class MercadolibreRepository
         $q->execute([$intent, $action, $id]);
     }
 
+    /**
+     * Olvida un aviso finalizado para que el siguiente envio cree uno nuevo.
+     * Solo aplica si Mercado Libre lo reporta como finalizado o eliminado.
+     */
+    public function republish(int $id): bool
+    {
+        $q = $this->pdo->prepare("UPDATE mercadolibre_ads SET external_id=NULL, external_url=NULL, listing_type_id=NULL,
+            remote_status='not_sent', intent='auto', desired_action='publish', sync_status='pending', submitted_hash='',
+            synced_hash='', version=version+1, attempts=0, uncertain=0, next_attempt_at=NULL, last_error=NULL, updated_at=NOW()
+            WHERE inmueble_id=? AND remote_status IN ('closed','deleted')");
+        $q->execute([$id]);
+        return $q->rowCount() > 0;
+    }
+
     public function target(array $ad, string $hash, string $action): bool
     {
         if ($ad['target_hash'] === $hash) {

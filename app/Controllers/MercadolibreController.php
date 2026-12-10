@@ -89,7 +89,7 @@ final class MercadolibreController
                     'card'=>['id'=>(int) $id,'mercadolibre'=>$repo->ad((int) $id)]]);
                 return;
             }
-            $actions = ['publicar' => 'publish', 'actualizar' => 'update', 'despublicar' => 'pause', 'eliminar' => 'delete'];
+            $actions = ['publicar' => 'publish', 'actualizar' => 'update', 'despublicar' => 'pause', 'eliminar' => 'delete', 'republicar' => 'publish'];
             if (!isset($actions[$action])) throw new RuntimeException('Accion no valida.');
             $property = (new InmuebleRepository())->findFull((int) $id);
             if (!$property) throw new RuntimeException('Inmueble no encontrado.');
@@ -105,7 +105,16 @@ final class MercadolibreController
             $repo = new MercadolibreRepository();
             if (!$repo->account()) throw new RuntimeException('Conecta la cuenta de Mercado Libre desde el panel.');
             $repo->ensure((int) $id, (string) $property['reference_id']);
-            $repo->manual((int) $id, $actions[$action]);
+            if ($action === 'republicar') {
+                if (($_POST['confirm_republish'] ?? '') !== '1') {
+                    throw new RuntimeException('Confirma la republicacion.');
+                }
+                if (!$repo->republish((int) $id)) {
+                    throw new RuntimeException('Solo se republica un aviso que Mercado Libre reporta como finalizado.');
+                }
+            } else {
+                $repo->manual((int) $id, $actions[$action]);
+            }
             // Release the session so polling can display processing while the API request runs.
             session_write_close();
             $result = (new MercadolibreSyncService())->run(1, (int) $id);

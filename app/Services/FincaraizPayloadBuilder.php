@@ -83,6 +83,8 @@ final class FincaraizPayloadBuilder
         if ($description === '') {
             throw new RuntimeException('La descripcion es obligatoria para Finca Raiz.');
         }
+        // El codigo al final permite al asesor identificar el inmueble cuando el cliente escribe desde el aviso.
+        $description = self::withReference($description, (string) $inmueble['reference_id']);
 
         $payload = [
             'external_code' => (string) $inmueble['reference_id'],
@@ -301,6 +303,17 @@ final class FincaraizPayloadBuilder
         $value = trim(preg_replace('/\s+/', ' ', (string) $value));
 
         return function_exists('mb_substr') ? mb_substr($value, 0, 49000) : substr($value, 0, 49000);
+    }
+
+    public static function withReference(string $description, string $reference): string
+    {
+        $reference = trim($reference);
+        if ($reference === '' || preg_match('/C[oó]digo:\s*' . preg_quote($reference, '/') . '\b/u', $description)) {
+            return $description;
+        }
+        $suffix = ' Código: ' . $reference;
+        $max = 49000 - mb_strlen($suffix);
+        return rtrim(mb_substr($description, 0, $max)) . $suffix;
     }
 
     private function age($constructionYear): int

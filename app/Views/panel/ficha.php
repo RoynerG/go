@@ -155,7 +155,9 @@ usort($logs, static fn ($a, $b) => strcmp((string) $b['created_at'], (string) $a
       <p class="hint">Mercado Libre no esta conectado o esta desactivado.<?php if (\App\Core\Auth::isAdmin()): ?> <a href="<?= e(url('/panel/conexiones')) ?>">Revisar conexion</a><?php endif; ?></p>
     <?php elseif (!$unavailable && ($ml['intent'] ?? '') !== 'deleted'): ?>
       <div class="actions">
-        <?php if ($mlPublished): ?>
+        <?php if (in_array($ml['remote_status'] ?? '', ['closed', 'deleted'], true)): ?>
+          <?= $action($base . '/mercadolibre/republicar', 'Republicar', 'btn-sm btn-primary', ['confirm' => 'El aviso finalizado no se puede reactivar. Se creara un aviso nuevo en Mercado Libre y usara un cupo del paquete.', 'fields' => ['confirm_republish' => '1']]) ?>
+        <?php elseif ($mlPublished): ?>
           <?= $action($base . '/mercadolibre/actualizar', 'Actualizar', 'btn-sm') ?>
           <?= $action($base . '/mercadolibre/despublicar', 'Pausar', 'btn-sm btn-danger-ghost', ['confirm' => 'Se pausara en Mercado Libre y el cron no lo reactivara.']) ?>
         <?php else: ?>

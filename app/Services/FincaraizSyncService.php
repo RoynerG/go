@@ -187,6 +187,11 @@ final class FincaraizSyncService
             return $this->storeQueuedResult((int) $ad['id'], $response, 'activate');
         }
 
+        // Con un aviso existente nunca se crea otro: se actualiza el mismo (evita duplicados tras un error).
+        if ($action === 'publish' && trim((string) ($ad['external_id'] ?? '')) !== '' && ($ad['remote_status'] ?? '') !== 'deleted') {
+            $action = 'update';
+        }
+
         $payload = $this->builder->build($inmueble, $ad);
         $hash = hash('sha256', json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
         if (($ad['remote_status'] ?? '') === 'active' && ($ad['payload_hash'] ?? '') === $hash && $action !== 'update') {
