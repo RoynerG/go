@@ -43,6 +43,18 @@ check(Sync::awaitingActivation(['status'=>'not_yet_active']), 'Creacion asincron
 check(Sync::awaitingActivation(['status'=>'paused','sub_status'=>['picture_download_pending']]), 'Fotos pendientes no requieren reactivar manualmente');
 check(!Sync::awaitingActivation(['status'=>'under_review','sub_status'=>['picture_download_pending']]), 'Moderacion real no se oculta como espera');
 check(!Sync::awaitingActivation(['status'=>'paused']), 'Pausa manual no se confunde con descarga de fotos');
+check(Sync::finished(['status'=>'closed']) && Sync::finished(['status'=>'paused','sub_status'=>['deleted']]) && !Sync::finished(['status'=>'paused']), 'Finalizado se distingue de pausado');
+$plain = Builder::plainText("Hermoso apto 🌴🏖️ con vista\t al mar • 3 hab – piscina <b>nuevo</b>\r\n\r\n\r\n\r\nÁrea 120 m²");
+check(!preg_match('/[\x{1F300}-\x{1FAFF}<>\t\r]/u', $plain) && str_contains($plain, 'Área 120 m²') && str_contains($plain, '- 3 hab - piscina'), 'Descripcion queda en texto plano sin emojis ni marcas');
+check(!str_contains($plain, "\n\n\n"), 'Sin saltos de linea repetidos');
+$hoods = [['id'=>'A','name'=>'Corregimiento Manzanillo del Mar'], ['id'=>'B','name'=>'Bocagrande'], ['id'=>'C','name'=>'Crespito'], ['id'=>'D','name'=>'Crespo Norte']];
+check((Builder::uniquePartialMatch($hoods, 'Manzanillo del Mar')['id'] ?? '') === 'A', 'Barrio contenido en un unico nombre oficial se homologa');
+check((Builder::uniquePartialMatch($hoods, 'bocagrande')['id'] ?? '') === 'B', 'Coincidencia exacta tiene prioridad');
+check(Builder::uniquePartialMatch($hoods, 'Crespo') === null || (Builder::uniquePartialMatch($hoods, 'Crespo')['id'] ?? '') === 'D', 'Varias coincidencias parciales no inventan barrio');
+check(Builder::uniquePartialMatch([['id'=>'X','name'=>'Crespo Norte'],['id'=>'Y','name'=>'Crespo Sur']], 'Crespo') === null, 'Ambiguo no se elige');
+check(Builder::uniquePartialMatch($hoods, 'No existe') === null, 'Barrio inexistente no se homologa');
+check(\App\Services\FincaraizPayloadBuilder::withReference('Apartamento con vista.', '12540') === 'Apartamento con vista. Código: 12540', 'Finca Raiz lleva el codigo al final');
+check(\App\Services\FincaraizPayloadBuilder::withReference('Texto. Código: 12540', '12540') === 'Texto. Código: 12540', 'No duplica el codigo');
 $_ENV['MERCADOLIBRE_DEFAULT_PROPERTY_AGE'] = '';
 check(Builder::propertyAge([]) === null, 'No inventa edad si el valor provisional esta deshabilitado');
 check(Builder::propertyAge(['ano_construccion'=>(int) date('Y')-12]) === 12, 'Antiguedad desde ano de construccion');
@@ -292,5 +304,20 @@ if (in_array('--database', $argv, true)) {
     }
     check($repo->ad(2)['external_id'] === 'MCO456' && $repo->ad(2)['submitted_hash'] === str_repeat('c',64), 'Creacion pendiente conserva ID y contenido enviado');
     check($client->replies === [], 'Todas las respuestas simuladas se utilizaron');
+
+    // Republicar un aviso finalizado: se olvida el ID viejo y se crea uno nuevo sin confundirlo con el cerrado.
+    $pdo->exec("UPDATE mercadolibre_ads SET external_id='MCO999', remote_status='active', intent='auto' WHERE inmueble_id=2");
+    check(!$repo->republish(2), 'No se republica un aviso que no esta finalizado');
+    $pdo->exec("UPDATE mercadolibre_ads SET remote_status='closed' WHERE inmueble_id=2");
+    check($repo->republish(2) && $repo->ad(2)['external_id'] === null && $repo->ad(2)['desired_action'] === 'publish', 'Republicar deja el inmueble listo para un aviso nuevo');
+    $closed = array_replace($remote, ['id'=>'MCO999','seller_custom_field'=>'TEST-2','status'=>'closed']);
+    $fresh = array_replace($remote, ['id'=>'MCO777','seller_custom_field'=>'TEST-2','status'=>'active']);
+    $client->replies = [['GET','/users/123/items/search?sku=TEST-2',$ok(['results'=>['MCO999'],'paging'=>['total'=>1]])], ['GET','/items/MCO999',$ok($closed)],
+        ['GET','/users/123/classifieds_promotion_packs?package_content=publications&status=active',$ok([$pack])],
+        ['POST','/items/validate',$ok([])], ['POST','/items',$ok($fresh)], ['POST','/items/MCO777/description',$ok([])], ['GET','/items/MCO777',$ok($fresh)]];
+    $service = new Sync($repo, $client);
+    $method = new ReflectionMethod($service, 'syncOne');
+    check($method->invoke($service, $repo->ad(2), array_replace($property, ['id'=>2,'reference_id'=>'TEST-2'])) === 'active', 'El aviso cerrado con el mismo codigo no bloquea la republicacion');
+    check($repo->ad(2)['external_id'] === 'MCO777' && $client->replies === [], 'Queda guardado el aviso nuevo');
 }
 echo "OK: {$checks} comprobaciones Mercado Libre. No se enviaron solicitudes reales.\n";

@@ -143,16 +143,20 @@ final class MercadolibreSyncService
         } else {
             $account = $this->repository->account();
             $found = MercadolibreClient::requireSuccess($this->client->get('/users/' . rawurlencode($account['user_id']) . '/items/search', ['sku' => $ad['reference_id']]));
-            $matches = $found['results'] ?? [];
-            if ((int) ($found['paging']['total'] ?? count($matches)) > 1) {
-                throw new RuntimeException('Hay varios anuncios con este codigo en Mercado Libre. Revisa los duplicados antes de continuar.');
-            }
-            if (count($matches) === 1) {
-                $candidate = MercadolibreClient::requireSuccess($this->client->get('/items/' . rawurlencode($matches[0])));
-                if ((string) ($candidate['seller_custom_field'] ?? '') !== (string) $ad['reference_id']) {
-                    throw new RuntimeException('La busqueda devolvio un anuncio con otro codigo.');
+            // Los avisos finalizados con el mismo codigo no cuentan: una republicacion crea uno nuevo.
+            $live = [];
+            foreach (array_slice($found['results'] ?? [], 0, 10) as $match) {
+                $candidate = MercadolibreClient::requireSuccess($this->client->get('/items/' . rawurlencode((string) $match)));
+                if ((string) ($candidate['seller_custom_field'] ?? '') !== (string) $ad['reference_id'] || self::finished($candidate)) {
+                    continue;
                 }
-                $item = $candidate;
+                $live[] = $candidate;
+            }
+            if (count($live) > 1) {
+                throw new RuntimeException('Hay varios anuncios activos o pausados con este codigo en Mercado Libre. Revisa los duplicados antes de continuar.');
+            }
+            if (count($live) === 1) {
+                $item = $live[0];
             } elseif (!empty($ad['uncertain'])) {
                 throw new RuntimeException('Una creacion anterior tuvo respuesta incierta. No se encontro aun el anuncio por codigo; revisa Mercado Libre antes de volver a crear.', 1002);
             }
@@ -186,8 +190,8 @@ final class MercadolibreSyncService
         if (!$property || !MercadolibrePayloadBuilder::available($property)) {
             throw new RuntimeException('El inmueble ya no esta disponible. El siguiente cron lo despublicara.');
         }
-        if ($item && ($item['status'] === 'closed' || in_array('deleted', $item['sub_status'] ?? [], true))) {
-            throw new RuntimeException('El anuncio esta finalizado. No se puede reactivar; requiere una republicacion revisada.');
+        if ($item && self::finished($item)) {
+            throw new RuntimeException('El anuncio esta finalizado en Mercado Libre. Usa "Republicar" en la ficha para crear un aviso nuevo (usa un cupo del paquete).');
         }
         if ($item && self::awaitingActivation($item)) {
             throw new RuntimeException('Anuncio creado. Mercado Libre esta procesando su activacion; se verificara sin reenviar las fotos.', 1003);
@@ -238,6 +242,11 @@ final class MercadolibreSyncService
             throw new RuntimeException('Mercado Libre informa estado ' . $status . '; falta confirmar ' . implode('/', $expected) . '.');
         }
         return $status;
+    }
+
+    public static function finished(array $item): bool
+    {
+        return ($item['status'] ?? '') === 'closed' || in_array('deleted', $item['sub_status'] ?? [], true);
     }
 
     public static function awaitingActivation(array $item): bool

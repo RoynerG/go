@@ -78,8 +78,14 @@ mismo lote. El refresh token tambien se renueva bajo bloqueo porque es de un uso
   Publicar manualmente vuelve a habilitar el seguimiento automatico.
 - Eliminar definitivamente: cerrar y eliminar en Mercado Libre, con confirmacion
   en el panel. El cron conserva esta decision y no lo vuelve a publicar.
-- Un anuncio ya cerrado requiere revisar una republicacion; no se crea otro
-  automaticamente.
+- Un anuncio finalizado no se reactiva ni se recrea automaticamente. En la ficha
+  aparece **Republicar**: crea un aviso nuevo (usa un cupo del paquete) y deja de
+  lado el finalizado con el mismo codigo. Pausar no libera cupo del paquete.
+- La descripcion se envia en texto plano: se quitan emojis, vinetas y simbolos
+  que Mercado Libre rechaza.
+- Si el barrio no coincide exacto, se acepta el unico barrio oficial de la ciudad
+  que lo contenga (ej. "Corregimiento Manzanillo del Mar"); si hay varios o
+  ninguno, se pide el cruce en `app_barrios_catalog`.
 
 El estado publicado se confirma consultando el item remoto, no solo por el envio
 de la solicitud. Los errores se muestran por inmueble en Operaciones, separados

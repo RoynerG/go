@@ -145,6 +145,10 @@ final class InmuebleRepository
         ) {
             $action = 'activate';
         }
+        // "Publicar" un aviso que ya existe activo solo lo fija: crear otro listing lo duplicaria.
+        $pinActive = $action === 'publish'
+            && trim((string) ($fincaraizAd['external_id'] ?? '')) !== ''
+            && in_array((string) ($fincaraizAd['remote_status'] ?? ''), ['active', 'pending'], true);
 
         if (!in_array($action, ['pause', 'verify'], true) && $inmueble['estado'] === 'no_disponible') {
             return false;
@@ -166,11 +170,11 @@ final class InmuebleRepository
             if (in_array($action, ['publish', 'activate', 'pause'], true)) {
                 // Fijado manualmente: la auditoria automatica no lo quita ni lo vuelve a marcar.
                 $value = $action === 'pause' ? 0 : 1;
-                $this->pdo->prepare('UPDATE inmuebles SET publicar_fincaraiz = :publicar, fincaraiz_manual = :manual WHERE id = :id')
+                $this->pdo->prepare('UPDATE inmuebles SET publicar_fincaraiz = :publicar, fincaraiz_manual = :manual, updated_at = updated_at WHERE id = :id')
                     ->execute(['publicar' => $value, 'manual' => $value, 'id' => $inmuebleId]);
             }
 
-            $this->ensureFincaraizActionAd($inmuebleId, $action);
+            $this->ensureFincaraizActionAd($inmuebleId, $pinActive ? 'update' : $action);
 
             $this->pdo->commit();
             return true;
@@ -506,7 +510,7 @@ final class InmuebleRepository
         if ($column === null) {
             return false;
         }
-        $statement = $this->pdo->prepare("UPDATE inmuebles SET {$column} = NULL WHERE id = ?");
+        $statement = $this->pdo->prepare("UPDATE inmuebles SET {$column} = NULL, updated_at = updated_at WHERE id = ?");
         $statement->execute([$inmuebleId]);
         return $statement->rowCount() > 0;
     }
