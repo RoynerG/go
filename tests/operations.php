@@ -30,9 +30,13 @@ for ($i=1; $i<=85; $i++) {
 $pdo->exec("INSERT INTO fincaraiz_ads VALUES (2,'update','failed','active','Falta foto','2026-09-20 12:00:00',NULL,NULL,2,0)");
 $pdo->exec("INSERT INTO proppit_logs VALUES (1,999,'delete_ad',1,NULL,'2026-09-21 12:00:00',200)");
 $repo = new OperationsRepository($pdo);
+$pdo->exec("UPDATE mercadolibre_ads SET updated_at='2026-09-25 08:00:00' WHERE inmueble_id=40");
+$pdo->exec("UPDATE fincaraiz_ads SET updated_at='2026-09-24 08:00:00' WHERE inmueble_id=2");
 $page = $repo->page([]);
 assertOperation($page['total'] === 86 && count($page['items']) === 20 && $page['pages'] === 5, 'Paginacion real, no limitada a recientes');
-assertOperation($page['items'][0]['sync_status'] === 'processing', 'Lo que se procesa aparece primero');
+assertOperation((int) $page['items'][0]['inmueble_id'] === 40 && $page['items'][1]['portal'] === 'fincaraiz', 'Lo mas reciente aparece primero');
+$pdo->exec("UPDATE mercadolibre_ads SET updated_at='2026-09-20 12:00:00' WHERE inmueble_id=40");
+$pdo->exec("UPDATE fincaraiz_ads SET updated_at='2026-09-20 12:00:00' WHERE inmueble_id=2");
 $last = $repo->page(['page'=>999]);
 assertOperation($last['page'] === 5 && count($last['items']) === 6, 'Pagina fuera de rango acotada');
 assertOperation($repo->page(['q'=>'REF-85'])['total'] === 1, 'Busca fuera de los primeros ochenta');

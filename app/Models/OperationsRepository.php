@@ -74,10 +74,10 @@ final class OperationsRepository
         $pages = max(1, (int) ceil($total / 20));
         $page = min($pages, max(1, (int) ($input['page'] ?? 1)));
         $offset = ($page - 1) * 20;
-        $order = $history ? '' : "CASE activity.sync_status WHEN 'processing' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,";
+        // Lo mas reciente primero en todas las vistas; los errores tienen su propia pestana.
         $query = $this->pdo->prepare("SELECT activity.*, i.reference_id, i.titulo, u.barrio
             FROM {$from} WHERE {$where}
-            ORDER BY {$order} activity.updated_at DESC, activity.portal, activity.entry_id DESC LIMIT 20 OFFSET {$offset}");
+            ORDER BY activity.updated_at DESC, activity.portal, activity.entry_id DESC LIMIT 20 OFFSET {$offset}");
         $query->execute($params);
         $items = $query->fetchAll(PDO::FETCH_ASSOC);
         foreach ($items as &$item) {
